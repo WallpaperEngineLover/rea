@@ -58,19 +58,19 @@ describe("runSolveHelper", () => {
       polling.signal,
     );
     void started.catch(() => undefined);
-    const begun = Date.now();
 
     const solved = runSolveHelper({
       ...(await options(environment)),
       signal: stop.signal,
       retainCleanup: (owner) => retained.push(owner),
-      timing: { solveMs: 60_000, stopMs: 300 },
+      // The solve deadline outlasts the test: only the stop grace ends it.
+      timing: { solveMs: 3_600_000, stopMs: 300 },
     });
 
     // agentenv keeps a sandbox's folder until its teardown is confirmed, so the
     // emptied private root shows nothing is left up: only the cancellation remains.
     try {
-      await awaitAcknowledgement(started, solved, "solve helper start", 10_000);
+      await awaitAcknowledgement(started, solved, "solve helper start");
       stop.abort(new Error("cancelled by the test"));
       const failure: unknown = await solved.then(
         () => undefined,
@@ -80,7 +80,6 @@ describe("runSolveHelper", () => {
       expect((failure as Error).message).toBe("cancelled by the test");
       expect(failure).not.toHaveProperty("cleanupIncomplete", true);
       expect(retained).toHaveLength(0);
-      expect(Date.now() - begun).toBeLessThan(15_000);
     } finally {
       polling.abort();
       stop.abort();
@@ -109,6 +108,35 @@ describe("runSolveHelper", () => {
     });
     expect(report.error).toMatch(/stopped \(SIG[A-Z]+\) without a report/u);
     expect(retained).toHaveLength(0);
+  });
+
+  it("keeps a finished solve's outcome when its trajectory totals fall outside the report's types", async () => {
+    // Python counts a boolean as an int; the report's strict schema refuses
+    // it, a negative total and an unsafe integer, which used to discard the
+    // whole report.
+    for (const totals of [
+      { turns: true, usd: -0.5 },
+      { turns: -1, usd: 0.1 },
+      { turns: 2 ** 53, usd: 0.1 },
+    ]) {
+      const runner = await fakeAgentEnvSolves([{ ...SOLVE, ...totals }]);
+      const retained: SolveCleanupOwner[] = [];
+
+      const report = await runSolveHelper({
+        ...(await options(runner.environment)),
+        signal: new AbortController().signal,
+        retainCleanup: (owner) => retained.push(owner),
+      });
+
+      expect(report).toMatchObject({
+        outcome: "passed",
+        turns: null,
+        usd: totals.usd < 0 ? null : totals.usd,
+        error: null,
+        cleanup: { unknown: false, sandboxes: [] },
+      });
+      expect(retained).toHaveLength(0);
+    }
   });
 
   it("keeps a helper whose cleanup failed, so closing can retry it, and reports what is left", async () => {

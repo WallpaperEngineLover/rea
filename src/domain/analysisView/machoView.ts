@@ -1,25 +1,24 @@
-import { analysisViewInputError } from "./analysisViewErrors.js";
+import { completeSummaryView } from "./analysisViewBase.js";
+import { viewParentIdentity } from "./viewParentIdentity.js";
+import {
+  invalidAnalysisViewSubject,
+  invalidAnalysisView,
+} from "./analysisViewErrors.js";
 import { z } from "zod";
-import type { AnalysisError } from "../analysisErrorBase.js";
 import { uniqueSorted } from "../canonicalOrdering.js";
 import { isMachOFormat } from "../binaryTargetTypes.js";
 import { machoSliceEncryptionViewSchema } from "../apple/machoEncryption.js";
-import {
-  inspectMachoSchema,
-  retainedInspectMachoSchema,
-} from "../native/nativeInspection.js";
-import { err, ok, type Result } from "../result.js";
-import { parseAnalysisViewResult } from "./analysisViewParent.js";
+import { inspectMachoSchema } from "../native/nativeInspection.js";
+import { ok } from "../result.js";
+import { createAnalysisViewResultReader } from "./analysisViewParent.js";
 import type { AnalysisViewParent } from "./analysisViewParent.js";
 import {
   ownedView,
   type AdmittedView,
   type SummaryAnalysisView,
 } from "./analysisViewShape.js";
-import {
-  completeWithinViewCoverage,
-  pageViewCoverage,
-} from "./analysisViewCoverage.js";
+import { pageViewCoverage } from "./analysisViewCoverage.js";
+import { evidenceFileTarget, evidenceSubjectTarget } from "../evidence.js";
 
 const MACHO_COLLECTIONS = [
   "entrypoints",
@@ -61,6 +60,13 @@ export const machoViewRows = {
   provenance: exactRows(shape.provenance),
 };
 
+type MachoPageSelection = {
+  [Facet in keyof typeof machoViewRows]: {
+    view: z.output<typeof machoViewRequestSchema> & { facet: Facet };
+    item: z.output<(typeof machoViewRows)[Facet]>;
+  };
+}[keyof typeof machoViewRows];
+
 /** The producer's own coverage of the paged collection, not of this page. */
 export const machoViewContextSchema = z.strictObject({
   source_total: z.int().nonnegative().nullable(),
@@ -75,6 +81,7 @@ const collectionCountSchema = z.strictObject({
 
 /** Slice identity and per-collection counts without the collections themselves. */
 export const machoSummarySchema = z.strictObject({
+  bundle_provenance: shape.bundle_provenance,
   format: shape.format,
   selected_architecture: shape.selected_architecture,
   endian: shape.endian,
@@ -91,55 +98,36 @@ export const machoSummarySchema = z.strictObject({
   limitation_count: z.int().nonnegative(),
 });
 
-type MachoReport = z.output<typeof retainedInspectMachoSchema>;
+type MachoReport = z.output<typeof inspectMachoSchema>;
 
-/** Admit a well-formed report whose recorded subject, if any, is a Mach-O. */
-const parseMachoReport = (
-  parent: AnalysisViewParent,
-): Result<MachoReport, AnalysisError> => {
-  const parsed = parseAnalysisViewResult(retainedInspectMachoSchema, parent);
-  if (!parsed.ok) return parsed;
-  if (parent.subject != null && !isMachOFormat(parent.subject.format))
-    return err(
-      analysisViewInputError([
-        {
-          path: ["source", "subject"],
-          reason: "invalid_value",
-          message:
-            "Mach-O parent Evidence subject must identify a thin or universal Mach-O.",
-        },
-      ]),
-    );
-  return ok(parsed.value);
-};
+const readMachoReport = createAnalysisViewResultReader(inspectMachoSchema);
 
 /** Counts replace rows; every collection caveat stays in the limitations. */
 const summarizeMacho = (
   report: MachoReport,
   parentLimitations: readonly string[],
 ) => {
-  const limitations = uniqueSorted([
-    ...parentLimitations,
-    ...report.limitations,
-    ...MACHO_COLLECTIONS.flatMap((name) => report[name].limitations),
-  ]);
-  const collections = Object.fromEntries(
-    MACHO_COLLECTIONS.map((name) => [
-      name,
-      {
-        returned: report[name].items.length,
-        total: report[name].total,
-        exhaustive: report[name].exhaustive,
-      },
-    ]),
-  ) as Record<MachoCollection, z.output<typeof collectionCountSchema>>;
+  const collections = {} as Record<
+    MachoCollection,
+    z.output<typeof collectionCountSchema>
+  >;
+  const allLimitations = [...parentLimitations, ...report.limitations];
+  let returned = 0;
+  for (const name of MACHO_COLLECTIONS) {
+    const { items, total, exhaustive, limitations } = report[name];
+    const count = items.length;
+    collections[name] = { returned: count, total, exhaustive };
+    returned += count;
+    for (const limitation of limitations) allLimitations.push(limitation);
+  }
+  const limitations = uniqueSorted(allLimitations);
   return {
     limitations,
-    returned: MACHO_COLLECTIONS.reduce(
-      (sum, name) => sum + report[name].items.length,
-      0,
-    ),
+    returned,
     summary: {
+      ...(report.bundle_provenance === undefined
+        ? {}
+        : { bundle_provenance: report.bundle_provenance }),
       format: report.format,
       selected_architecture: report.selected_architecture,
       endian: report.endian,
@@ -163,39 +151,34 @@ export const projectMachoView = (
     SummaryAnalysisView | z.output<typeof machoViewRequestSchema>
   >(admitted, "summary", "macho");
   if (view === undefined)
-    return err(
-      analysisViewInputError([
-        {
-          path: ["view"],
-          reason: "invalid_value",
-          message: "Mach-O inspection supports summary and macho views.",
-        },
-      ]),
+    return invalidAnalysisView(
+      "Mach-O inspection supports summary and macho views.",
     );
-  const parsed = parseMachoReport(parent);
+  const parsed = readMachoReport(parent);
   if (!parsed.ok) return parsed;
+  const file = evidenceFileTarget(parent);
+  if (file !== undefined && !isMachOFormat(file.format))
+    return invalidAnalysisViewSubject(
+      "Mach-O parent Evidence subject must identify a thin or universal Mach-O.",
+    );
   const report = parsed.value;
   const incomplete = MACHO_COLLECTIONS.filter(
     (name) => !report[name].exhaustive,
   );
+  const subject = evidenceSubjectTarget(parent.subject);
   const shared = {
-    parent_evidence_id: parent.evidenceId,
-    parent_operation: "inspect_macho" as const,
-    parent_digest: parent.evidenceId.slice(3),
+    ...viewParentIdentity(parent, "inspect_macho"),
     artifact:
-      parent.subject == null
+      subject === undefined
         ? { path: "", sha256: null }
-        : {
-            path: parent.subject.local_path,
-            sha256: parent.subject.digest.sha256,
-          },
+        : { path: subject.path, sha256: subject.sha256 },
     unknowns: [
       ...(incomplete.length === 0
         ? []
         : [
             `Inspection did not establish exhaustive ${incomplete.join(", ")}; page exhaustion does not establish absence of unreturned rows.`,
           ]),
-      ...(parent.subject == null
+      ...(file === undefined
         ? [
             "The parent has no recorded subject, so the inspected artifact path and SHA-256 are unknown.",
           ]
@@ -207,14 +190,12 @@ export const projectMachoView = (
       report,
       parent.limitations,
     );
-    return ok({
-      kind: "summary" as const,
+    return completeSummaryView(
+      { ...shared, limitations },
       view,
-      ...shared,
-      limitations,
       summary,
-      coverage: completeWithinViewCoverage(returned, returned),
-    });
+      returned,
+    );
   }
   const source =
     view.facet === "provenance"
@@ -236,38 +217,12 @@ export const projectMachoView = (
     source_total: source.total,
     source_exhaustive: source.exhaustive,
   };
-  const page = <Facet extends MachoCollection | "provenance", Row>(
-    facet: Facet,
-    rows: Row[],
-  ) => {
-    const item = rows.slice(view.offset, view.offset + view.limit);
-    return {
-      ...common,
-      view: { ...view, facet },
-      item,
-      coverage: pageViewCoverage(view.offset, item.length, rows.length),
-    };
-  };
-  switch (view.facet) {
-    case "entrypoints":
-      return ok(page("entrypoints", report.entrypoints.items));
-    case "architectures":
-      return ok(page("architectures", report.architectures.items));
-    case "build_metadata":
-      return ok(page("build_metadata", report.build_metadata.items));
-    case "load_commands":
-      return ok(page("load_commands", report.load_commands.items));
-    case "dependencies":
-      return ok(page("dependencies", report.dependencies.items));
-    case "imports":
-      return ok(page("imports", report.imports.items));
-    case "exports":
-      return ok(page("exports", report.exports.items));
-    case "segments":
-      return ok(page("segments", report.segments.items));
-    case "encryption":
-      return ok(page("encryption", report.encryption.items));
-    case "provenance":
-      return ok(page("provenance", report.provenance));
-  }
+  const item = source.items.slice(view.offset, view.offset + view.limit);
+  // The selected facet and its rows come from the same retained collection.
+  const selection = { view: { ...view }, item } as MachoPageSelection;
+  return ok({
+    ...common,
+    ...selection,
+    coverage: pageViewCoverage(view.offset, item.length, source.items.length),
+  });
 };

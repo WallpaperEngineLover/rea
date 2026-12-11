@@ -1,3 +1,4 @@
+import { evidenceResult } from "../support/mcp/toolResult.js";
 import { createHash } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -134,11 +135,13 @@ cliTest(
       left: sources[0]!,
       right: sources[1]!,
     });
-    expect(compared.isError, JSON.stringify(compared)).not.toBe(true);
-    const report = managedMemberComparisonResultSchema.parse(
-      parseEvidence(compared.structuredContent).normalized_result,
+    const report = evidenceResult(
+      compared,
+      managedMemberComparisonResultSchema,
     );
-    expect(report.coverage.status).toBe("partial");
+    // The delta's baseline-dependent selection cannot establish its scope, so
+    // the comparison's coverage is unknown rather than a known gap.
+    expect(report.coverage.status).toBe("unknown");
     expect(report.summary).toMatchObject({ added: 0, removed: 0, unknown: 2 });
     expect(report.evidence_links).toEqual(
       sources.map(({ evidence_id }) => evidence_id),

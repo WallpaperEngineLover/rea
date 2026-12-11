@@ -1,8 +1,13 @@
-import { createInspectionResources } from "../../fixtures/inspectionResources.js";
+import { createFakeJdk } from "../../fixtures/android/jadxJavaHome.js";
+import {
+  HOST_PLATFORM,
+  type HostPlatform,
+} from "../../../src/platform/HostPlatform.js";
+import { createTestArtifactResourceScope } from "../../fixtures/artifactResourceScope.js";
 import { chmod, mkdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { expect, it as test, onTestFinished } from "vitest";
+import { expect, it as test } from "vitest";
 
 import { inspectJadxProvider as inspectProvider } from "../../../src/android/JadxDoctor.js";
 import { JADX_RELEASE } from "../../../src/android/JadxRelease.js";
@@ -10,14 +15,15 @@ import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { writeJadxJarInventory } from "../../fixtures/android/jadxJar.js";
 import { writeOrderedZip } from "../../fixtures/artifactEntryOrder.js";
 
-const inspectionOwner = () => {
-  const resources = createInspectionResources();
-  onTestFinished(() => resources.close());
-  return resources.owner;
-};
 const inspectJadxProvider = (
   environment: Parameters<typeof inspectProvider>[0],
-) => inspectProvider(environment, inspectionOwner());
+  host: HostPlatform = HOST_PLATFORM,
+) =>
+  inspectProvider(
+    environment,
+    createTestArtifactResourceScope().forCloseOwners(),
+    host,
+  );
 
 const it = test.skipIf(process.platform === "win32");
 
@@ -43,7 +49,7 @@ it("publishes REA_JADX_MCP_JAR as registration environment when the configured J
         name: "configuration",
         ok: true,
         code: null,
-        classification: "config_drift",
+        classification: "healthy",
         details: { operation_timeout_ms: 120_000 },
       },
     ],
@@ -305,7 +311,7 @@ it("guides deadline correction when REA_JADX_OPERATION_TIMEOUT_MS is invalid", a
 it("guides JDK selection when the Java runtime is older than 17", async () => {
   const root = await createTestTempDirectory("rea-jadx-doctor-oldjdk-");
   const jar = join(root, "jadx-headless-mcp.jar");
-  const javaHome = await createFakeJdk(root, "11");
+  const javaHome = await createFakeJdk(root, { major: 11 });
   await writeJadxJarInventory(jar);
 
   const inspection = await inspectJadxProvider({
@@ -334,54 +340,26 @@ it("guides JAR replacement when the JAR misses bridge classes", async () => {
 });
 
 it("remediates an unsupported host with platform guidance", async () => {
-  const originalPlatform = process.platform;
-  Object.defineProperty(process, "platform", {
-    value: "sunos",
-    configurable: true,
-  });
-  try {
-    const inspection = await inspectJadxProvider({
-      REA_JADX_MCP_JAR: "/opt/jadx-headless-mcp.jar",
-    });
+  const inspection = await inspectJadxProvider(
+    { REA_JADX_MCP_JAR: "/opt/jadx-headless-mcp.jar" },
+    { platform: "sunos", architecture: "x64" },
+  );
 
-    expect(inspection.checks[0]?.code).toBe("unsupported_host");
-    expect(inspection.checks[0]?.remediation).toContain("Linux");
-  } finally {
-    Object.defineProperty(process, "platform", {
-      value: originalPlatform,
-      configurable: true,
-    });
-  }
+  expect(inspection.checks[0]?.code).toBe("unsupported_host");
+  expect(inspection.checks[0]?.remediation).toContain("Linux");
 });
 
 it("guides Windows native package correction when process ownership is unavailable", async () => {
-  const originalPlatform = process.platform;
-  const originalArch = process.arch;
-  Object.defineProperty(process, "platform", {
-    value: "win32",
-    configurable: true,
-  });
-  Object.defineProperty(process, "arch", { value: "x64", configurable: true });
-  try {
-    const inspection = await inspectJadxProvider({
-      REA_JADX_MCP_JAR: "/opt/jadx-headless-mcp.jar",
-    });
+  const inspection = await inspectJadxProvider(
+    { REA_JADX_MCP_JAR: "/opt/jadx-headless-mcp.jar" },
+    { platform: "win32", architecture: "x64" },
+  );
 
-    expect(inspection.checks[0]?.code).toBe("runtime_missing");
-    expect(inspection.checks[0]?.remediation).toContain(
-      "Windows x64 REA package",
-    );
-    expect(inspection.checks[0]?.remediation).not.toContain("JAVA_HOME");
-  } finally {
-    Object.defineProperty(process, "platform", {
-      value: originalPlatform,
-      configurable: true,
-    });
-    Object.defineProperty(process, "arch", {
-      value: originalArch,
-      configurable: true,
-    });
-  }
+  expect(inspection.checks[0]?.code).toBe("runtime_missing");
+  expect(inspection.checks[0]?.remediation).toContain(
+    "Windows x64 REA package",
+  );
+  expect(inspection.checks[0]?.remediation).not.toContain("JAVA_HOME");
 });
 
 it("guides Java probe correction when the module listing is unparseable", async () => {
@@ -406,44 +384,14 @@ it("guides Java probe correction when the module listing is unparseable", async 
   expect(inspection.checks[0]?.remediation).not.toContain("REA_JADX_MCP_JAR");
 });
 
-const createFakeJdk = async (root: string, major = "21"): Promise<string> => {
-  const javaHome = join(root, "fake-jdk");
-  const bin = join(javaHome, "bin");
-  const java = join(bin, "java");
-  await mkdir(bin, { recursive: true });
-  await writeFile(
-    java,
-    `#!/bin/sh\nprintf 'java.base@${major}\\njdk.compiler@${major}\\n'\n`,
-  );
-  await chmod(java, 0o700);
-  return javaHome;
-};
-
 it("classifies missing Windows native artifacts as missing dependencies", async () => {
-  const originalPlatform = process.platform;
-  const originalArch = process.arch;
-  Object.defineProperty(process, "platform", {
-    value: "win32",
-    configurable: true,
-  });
-  Object.defineProperty(process, "arch", { value: "x64", configurable: true });
-  try {
-    const inspection = await inspectJadxProvider({
-      REA_JADX_MCP_JAR: "/opt/jadx-headless-mcp.jar",
-    });
+  const inspection = await inspectJadxProvider(
+    { REA_JADX_MCP_JAR: "/opt/jadx-headless-mcp.jar" },
+    { platform: "win32", architecture: "x64" },
+  );
 
-    expect(inspection.checks[0]?.code).toBe("runtime_missing");
-    expect(inspection.checks[0]?.classification).toBe("missing_dependency");
-  } finally {
-    Object.defineProperty(process, "platform", {
-      value: originalPlatform,
-      configurable: true,
-    });
-    Object.defineProperty(process, "arch", {
-      value: originalArch,
-      configurable: true,
-    });
-  }
+  expect(inspection.checks[0]?.code).toBe("runtime_missing");
+  expect(inspection.checks[0]?.classification).toBe("missing_dependency");
 });
 
 it("classifies malformed JAVA_HOME as configuration drift", async () => {

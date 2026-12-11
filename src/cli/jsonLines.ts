@@ -1,9 +1,10 @@
-import type { Filter } from "incur";
-
 import { err, ok, type Result } from "../domain/result.js";
 
 import { AnalysisInputError } from "../domain/analysisErrorCore.js";
-import { jsonParts } from "../domain/jsonSerialization.js";
+import type { JsonShape } from "../domain/jsonShape.js";
+import { isRecord } from "../kernel/isRecord.js";
+import { jsonLineParts } from "./jsonOutput.js";
+import type { OutputFilterPath } from "./outputFilter.js";
 
 /** Reserved control-record marker, not an advertised external JSON Schema. */
 export const JSON_LINES_PROTOCOL = "jsonl/v1";
@@ -56,9 +57,6 @@ export interface JsonLinesPlan extends Collection {
   readonly filter: string | undefined;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const atPath = (value: unknown, path: readonly string[]): unknown => {
   for (const key of path) {
     if (!isRecord(value) || !Object.hasOwn(value, key)) return undefined;
@@ -99,14 +97,7 @@ const examineBoundaries = (
   return { found, rejected };
 };
 
-type Shape =
-  | "absent"
-  | "null"
-  | "array"
-  | "object"
-  | "string"
-  | "number"
-  | "boolean";
+type Shape = JsonShape["root_type"] | "absent";
 
 /** One examined value that JSON Lines refused, at its emitted-document path. */
 interface Observation {
@@ -117,14 +108,13 @@ interface Observation {
 const shapeOf = (value: unknown): Shape => {
   if (value === null) return "null";
   if (Array.isArray(value)) return "array";
-  switch (typeof value) {
+  const type = typeof value;
+  switch (type) {
     case "object":
-      return "object";
     case "string":
-      return "string";
     case "boolean":
-      return "boolean";
     case "number":
+      return type;
     case "bigint":
       return "number";
     default:
@@ -149,7 +139,7 @@ const describe = ({ path, shape }: Observation): string =>
 
 /** Caller-visible key paths, before any slice, selected by --filter-output. */
 const selectionPaths = (
-  paths: ReturnType<typeof Filter.parse> | undefined,
+  paths: readonly OutputFilterPath[] | undefined,
 ): string[][] => {
   const selected = new Map<string, string[]>();
   for (const path of paths ?? []) {
@@ -203,7 +193,7 @@ interface JsonLinesOptions {
   readonly source?: unknown;
   readonly filter?: string;
   /** Parsed --filter-output paths, used only to name the refused selection. */
-  readonly filterPaths?: ReturnType<typeof Filter.parse>;
+  readonly filterPaths?: readonly OutputFilterPath[];
   readonly fullOutput?: boolean;
 }
 
@@ -346,12 +336,6 @@ export function* jsonLinesParts(plan: JsonLinesPlan): Generator<string> {
   for (const record of jsonLinesRecords(plan)) {
     yield* jsonLineParts(record);
   }
-}
-
-/** One record stays one line even when the record itself is an array. */
-export function* jsonLineParts(record: unknown): Generator<string> {
-  yield* jsonParts(record);
-  yield "\n";
 }
 
 /** Newline-separated records also bound the token estimator's working set. */
